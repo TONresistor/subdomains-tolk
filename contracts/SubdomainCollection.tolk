@@ -12,7 +12,7 @@ contract SubdomainCollection {
     author: "tolk-subdomains"
     version: "5.0.0"
     description: "Per-domain DNS registry with claimable Linked ownership, access policy and immutable pricing."
-    incomingMessages: AllowedCollectionMessage
+    incomingMessages: AllowedCollectionMessage | LockCollection | OwnershipAssigned | Excesses
     storage: CollectionStorage
     storageAtDeployment: CollectionSkeleton
 }
@@ -20,7 +20,7 @@ contract SubdomainCollection {
 type AllowedCollectionMessage =
     | RegisterSubdomain
     | ItemReady
-    | ReportStaticData
+    | ReportMintStatus
     | SetAccessMode
     | SetAllowlistEntry
     | WithdrawFees
@@ -114,6 +114,27 @@ fun sendRevenuePayout(recipient: address, amount: coins) {
         body: beginCell().endCell(),
     });
     payout.send(SEND_MODE_PAY_FEES_SEPARATELY);
+}
+
+fun sendExcesses(recipient: address, queryId: uint64, revenue: coins = 0) {
+    val reply = createMessage({
+        bounce: BounceMode.NoBounce,
+        dest: recipient,
+        value: revenue,
+        body: Excesses { queryId },
+    });
+    reply.send(SEND_MODE_CARRY_ALL_REMAINING_MESSAGE_VALUE);
+}
+
+fun sendUnreservedExcesses(recipient: address, queryId: uint64) {
+    val refund = createMessage({
+        bounce: BounceMode.NoBounce,
+        dest: recipient,
+        value: 0,
+        body: Excesses { queryId },
+    });
+    // SAFETY: retained funds are reserved before all sends; only unreserved caller funds leave.
+    refund.send(SEND_MODE_CARRY_ALL_BALANCE);
 }
 
 fun parseLinkedParentAction(payload: TransferForwardPayload): LinkedParentAction? {
@@ -335,6 +356,7 @@ fun processRegistration(
         );
     storage.policy = policy.toCell();
 
+    reserveGramsOnBalance(price, RESERVE_MODE_INCREASE_BY_ORIGINAL_BALANCE);
     val itemCode = subdomainItemCompiledCode();
     val deployMsg = createMessage({
         bounce: BounceMode.RichBounce,
@@ -357,16 +379,7 @@ fun processRegistration(
     }
     storage.save();
 
-    val refund = inValue - price - mintFunding;
-    if (refund > 0) {
-        val refundMsg = createMessage({
-            body: Excesses { queryId },
-            bounce: BounceMode.NoBounce,
-            dest: senderAddress,
-            value: refund,
-        });
-        refundMsg.send(SEND_MODE_PAY_FEES_SEPARATELY);
-    }
+    sendUnreservedExcesses(senderAddress, queryId);
 }
 
 // Rich bounces authenticate failed item initialization.
@@ -478,13 +491,7 @@ fun onBouncedMessage(in: InMessageBounced) {
     storage.policy = policy.toCell();
     storage.save();
 
-    val refund = createMessage({
-        bounce: BounceMode.NoBounce,
-        dest: init.minter,
-        value: pending.price + in.valueCoins,
-        body: Excesses { queryId: init.queryId },
-    });
-    refund.send(SEND_MODE_PAY_FEES_SEPARATELY);
+    sendExcesses(init.minter, init.queryId, pending.price);
 }
 
 fun onInternalMessage(in: InMessage) {
@@ -700,6 +707,7 @@ fun onInternalMessage(in: InMessage) {
         val origin = storage.origin.load();
         assert (duplicate.parentDomain == storage.parentDomain) throw ERROR_NOT_FROM_MASTER;
         assert (duplicate.isLinked == origin.isLinkedAtDeployment) throw ERROR_NOT_FROM_MASTER;
+        reserveGramsOnBalance(0, RESERVE_MODE_INCREASE_BY_ORIGINAL_BALANCE);
         notifyFactory(
             storage.master,
             duplicate.deploymentId,
@@ -710,13 +718,7 @@ fun onInternalMessage(in: InMessage) {
             duplicate.isLinked,
             false,
         );
-        val duplicateRefund = createMessage({
-            bounce: false,
-            dest: duplicate.admin,
-            value: 0,
-            body: Excesses { queryId: duplicate.queryId },
-        });
-        duplicateRefund.send(SEND_MODE_CARRY_ALL_REMAINING_MESSAGE_VALUE);
+        sendUnreservedExcesses(duplicate.admin, duplicate.queryId);
         return;
     }
 
@@ -742,25 +744,25 @@ fun onInternalMessage(in: InMessage) {
                 in.senderAddress == calcDeployedItem(msg.index, itemCode).calculateAddress()
             ) throw ERROR_NOT_FROM_COLLECTION;
             finalizePendingMint(mutate storage, msg.index, msg.queryId, msg.minter);
+            sendExcesses(msg.minter, msg.queryId);
         }
 
-        ReportStaticData => {
+        ReportMintStatus => {
             val itemCode = subdomainItemCompiledCode();
             assert (
                 in.senderAddress == calcDeployedItem(msg.itemIndex, itemCode).calculateAddress()
             ) throw ERROR_NOT_FROM_COLLECTION;
-            assert (msg.collectionAddress == contract.getAddress()) throw ERROR_NOT_FROM_COLLECTION;
             val policy = storage.policy.load();
-            if (!policy.pendingMints.exists(msg.itemIndex)) {
-                return;
+            if (policy.pendingMints.exists(msg.itemIndex)) {
+                val pending = policy.pendingMints.mustGet(msg.itemIndex).load();
+                finalizePendingMint(
+                    mutate storage,
+                    msg.itemIndex,
+                    pending.queryId,
+                    pending.minter,
+                );
             }
-            val pending = policy.pendingMints.mustGet(msg.itemIndex).load();
-            finalizePendingMint(
-                mutate storage,
-                msg.itemIndex,
-                pending.queryId,
-                pending.minter,
-            );
+            sendExcesses(msg.responseDestination, msg.queryId);
         }
 
         SetAccessMode => {
@@ -770,6 +772,7 @@ fun onInternalMessage(in: InMessage) {
             policy.accessMode = msg.accessMode;
             storage.policy = policy.toCell();
             storage.save();
+            sendExcesses(in.senderAddress, msg.queryId);
         }
 
         SetAllowlistEntry => {
@@ -783,6 +786,7 @@ fun onInternalMessage(in: InMessage) {
             }
             storage.policy = policy.toCell();
             storage.save();
+            sendExcesses(in.senderAddress, msg.queryId);
         }
 
         WithdrawFees => {
@@ -797,7 +801,7 @@ fun onInternalMessage(in: InMessage) {
             policy.withdrawableRevenue -= amount;
             storage.policy = policy.toCell();
             storage.save();
-            sendRevenuePayout(storage.admin, amount);
+            sendExcesses(in.senderAddress, msg.queryId, amount);
         }
 
         // ---------------- admin: transfer role ----------------
@@ -865,7 +869,9 @@ fun onInternalMessage(in: InMessage) {
                 !storage.isLinked
             ) throw ERROR_LINKED_NO_CUSTODY;                          // we can't write the parent's records
             assert (in.valueCoins >= RESOLVER_PIN_FUND) throw ERROR_INSUFFICIENT_BALANCE;
+            reserveGramsOnBalance(0, RESERVE_MODE_INCREASE_BY_ORIGINAL_BALANCE);
             pinNextResolver(storage.parentDomain, msg.queryId, SEND_MODE_PAY_FEES_SEPARATELY);
+            sendUnreservedExcesses(in.senderAddress, msg.queryId);
         }
 
         SetLabelReserved => {
@@ -878,6 +884,7 @@ fun onInternalMessage(in: InMessage) {
             }
             storage.names = names.toCell();
             storage.save();
+            sendExcesses(in.senderAddress, msg.queryId);
         }
 
         // ---------------- admin: rescue NFT ----------------
@@ -1000,7 +1007,10 @@ fun onInternalMessage(in: InMessage) {
                 bounce: BounceMode.NoBounce,
                 dest: item,
                 value: 0,
-                body: GetStaticData { queryId: msg.queryId },
+                body: GetMintStatus {
+                    queryId: msg.queryId,
+                    responseDestination: in.senderAddress,
+                },
             });
             probe.send(SEND_MODE_CARRY_ALL_REMAINING_MESSAGE_VALUE);
         }

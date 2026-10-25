@@ -2,6 +2,9 @@
 import "@acton/emulation/network"
 import "@acton/emulation/testing"
 import "@acton/testing/expect"
+import "@acton/tlb/maybe"
+import "@acton/types/big_array"
+import "@acton/types/message"
 import "@acton/types/transaction"
 import "@contracts/dns-utils"
 import "@contracts/messages"
@@ -196,4 +199,50 @@ fun mintSubdomain(
     expect(deployTx).toBeNotNull();
     val item = SubdomainItem.fromAddress(deployTx!.getAccountAddress());
     return (item, res);
+}
+
+fun mintExcesses(
+    result: SendResultList,
+    collection: address,
+    minter: address,
+    queryId: uint64,
+): coins {
+    var total: coins = 0;
+    var count = 0;
+    var i = 0;
+    repeat (result.size()) {
+        val tx = result.at(i).tx.load();
+        val info = tx.loadInMsg<RemainingBitsAndRefs>().info;
+        if (info is TlbInternalMessage) {
+            if (info.src == collection && info.dest == minter) {
+                expect(tx.loadBody<Excesses>().queryId).toEqual(queryId);
+                expect(info.bounce).toEqual(false);
+                expect(info.value.grams).toBeGreater(0);
+                total += info.value.grams;
+                count += 1;
+            }
+        }
+        i += 1;
+    }
+    expect(count).toEqual(2);
+    return total;
+}
+
+fun collectionRent(result: SendResultList, collection: address): coins {
+    var rent: coins = 0;
+    var i = 0;
+    repeat (result.size()) {
+        val tx = result.at(i).tx.load();
+        if (tx.getAccountAddress() == collection) {
+            val description = tx.description.load();
+            if (description is TlbTransOrd) {
+                val storage = description.storagePh.unwrapOr(null);
+                if (storage != null) {
+                    rent += storage.storageFeesCollected;
+                }
+            }
+        }
+        i += 1;
+    }
+    return rent;
 }

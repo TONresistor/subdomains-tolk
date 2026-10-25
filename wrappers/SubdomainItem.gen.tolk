@@ -119,6 +119,37 @@ fun SubdomainItem.sendGetStaticData(
     return net.send(from, genericMsg);
 }
 
+fun SubdomainItem.sendGetMintStatus(
+    self,
+    from: address,
+    queryId: uint64,
+    responseDestination: address,
+    config: SendParams = {},
+): SendResultList {
+    val genericMsg = createMessage({
+        bounce: config.bounce,
+        value: config.value,
+        dest: self.address,
+        body: GetMintStatus { queryId, responseDestination },
+    });
+    return net.send(from, genericMsg);
+}
+
+fun SubdomainItem.sendExcesses(
+    self,
+    from: address,
+    queryId: uint64,
+    config: SendParams = {},
+): SendResultList {
+    val genericMsg = createMessage({
+        bounce: config.bounce,
+        value: config.value,
+        dest: self.address,
+        body: Excesses { queryId },
+    });
+    return net.send(from, genericMsg);
+}
+
 /// Send message to the contract with a custom body cell
 fun SubdomainItem.sendAny(
     self,

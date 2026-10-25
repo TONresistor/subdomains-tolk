@@ -6,8 +6,8 @@ import "prices"
 // ---- fee/economy constants ----
 const MIN_TONS_FOR_STORAGE = grams("0.05")
 const ITEM_DEPLOY_COST = grams("0.06")
-const ITEM_READY_VALUE = grams("0.002")
-const MINT_FEE_BUFFER = grams("0.01")
+const ITEM_READY_VALUE = grams("0.005")
+const MINT_FEE_BUFFER = grams("0.04")
 const COLLECTION_MIN_BALANCE = grams("0.05")
 const COLLECTION_DEPLOY_VALUE = grams("0.13")
 const FACTORY_READY_VALUE = grams("0.002")

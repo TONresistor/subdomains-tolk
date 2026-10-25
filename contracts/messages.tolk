@@ -223,6 +223,17 @@ struct (0x434d494e) ConfirmMint {
     index: uint256
 }
 
+struct (0x2766170d) GetMintStatus {
+    queryId: uint64
+    responseDestination: address
+}
+
+struct (0xcfc976dc) ReportMintStatus {
+    queryId: uint64
+    itemIndex: uint256
+    responseDestination: address
+}
+
 // This struct is placed in the TEP-62 forward_payload, normally behind the Either ref bit.
 struct (0x4c4e4b33) LinkedParentAction {
     action: uint8

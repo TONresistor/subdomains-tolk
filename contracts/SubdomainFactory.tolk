@@ -58,7 +58,7 @@ contract SubdomainFactory {
     author: "tolk-subdomains"
     version: "5.0.0"
     description: "Global factory for permanent Locked and self-custody Linked subdomain collections."
-    incomingMessages: AllowedFactoryMessage
+    incomingMessages: AllowedFactoryMessage | Excesses
     storage: FactoryStorage
 }
 
@@ -734,8 +734,16 @@ fun onInternalMessage(in: InMessage) {
             assert (in.valueCoins >= HANDOFF_RETRY_VALUE) throw ERROR_INSUFFICIENT_BALANCE;
             if (pending.phase == PHASE_AWAITING_HANDOFF) {
                 if (pending.inFlight) {
+                    reserveGramsOnBalance(0, RESERVE_MODE_INCREASE_BY_ORIGINAL_BALANCE);
                     requestParentHandoffConfirmation(pending, expected);
-                    refundRemainingMessageValue(pending.admin, msg.queryId);
+                    val refund = createMessage({
+                        bounce: BounceMode.NoBounce,
+                        dest: pending.admin,
+                        value: 0,
+                        body: Excesses { queryId: msg.queryId },
+                    });
+                    // SAFETY: the pre-existing balance is reserved; only unused retry funding can leave.
+                    refund.send(SEND_MODE_CARRY_ALL_BALANCE);
                     return;
                 }
                 pending.inFlight = true;

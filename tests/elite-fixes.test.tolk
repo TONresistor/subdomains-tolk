@@ -2,6 +2,8 @@
 import "@acton/emulation/network"
 import "@acton/emulation/testing"
 import "@acton/testing/expect"
+import "@acton/types/message"
+import "@acton/types/transaction"
 import "@contracts/errors"
 import "@contracts/messages"
 import "@contracts/prices"
@@ -68,23 +70,66 @@ get fun `test elite: factory deploys a zero-price collection`() {
 }
 
 // #3 EnforceResolver: the caller must fund the pin, otherwise it would drain the collection.
-get fun `test elite: enforce_resolver requires the caller to fund the pin`() {
+get fun `test elite: enforce_resolver requires funding and refunds only unused caller funds`() {
+    testing.setNow(1700000000);
     val (coll, parent, _owner, user) = deployLockedCollection();
-
+    mintSubdomain(coll, user, "alice", coll.getMintQuote(user.address, 5).requiredValue);
+    testing.processSingleTraceStep(
+        user.address,
+        createMessage({
+            bounce: true,
+            dest: coll.address,
+            value: coll.getMintQuote(user.address, 5).requiredValue,
+            body: RegisterSubdomain {
+                queryId: 50,
+                label: labelSlice("bobby").toCell(),
+                setWalletToMinter: false,
+                content: testOnchainMetadata(),
+            },
+        }),
+    );
+    val before = testing.getAccountBalance(coll.address);
     val low = coll.sendEnforceResolver(
         user.address,
         1,
         { value: RESOLVER_PIN_FUND - 1, bounce: true },
     );
     expect(low).toHaveFailedTx({ to: coll.address, exitCode: ERROR_INSUFFICIENT_BALANCE });
-
-    val ok = coll.sendEnforceResolver(
-        user.address,
-        2,
-        { value: RESOLVER_PIN_FUND, bounce: true },
-    );
-    expect(ok).toHaveSuccessfulTx({ to: coll.address });
-    expect(ok.findTransaction({ from: coll.address, to: parent.address })).toBeNotNull();
+    expect(low.findTransaction<ChangeDnsRecord>({ from: coll.address })).toEqual(null);
+    expect(low.findTransaction<Excesses>({ from: coll.address })).toEqual(null);
+    var i = 0;
+    repeat (3) {
+        val value = i == 1 ? grams("0.2") : RESOLVER_PIN_FUND;
+        val queryId = 2 + i;
+        val result = coll.sendEnforceResolver(user.address, queryId, { value, bounce: true });
+        expect(result).toHaveSuccessfulTx({ to: coll.address });
+        expect(result.findTransaction({ to: coll.address })!.outmsgCnt).toEqual(2);
+        val pin = result.findTransaction<ChangeDnsRecord>({ from: coll.address, to: parent.address });
+        expect(pin).toBeNotNull();
+        expect(pin!.loadBody<ChangeDnsRecord>().queryId).toEqual(queryId);
+        val pinInfo = pin!.loadInMsg<ChangeDnsRecord>().info;
+        if (pinInfo is TlbInternalMessage) {
+            expect(pinInfo.value.grams).toEqual(RESOLVER_PIN_VALUE);
+        } else {
+            throw 0;
+        }
+        val refund = result.findTransaction<Excesses>({ from: coll.address, to: user.address });
+        expect(refund).toBeNotNull();
+        expect(refund!.loadBody<Excesses>().queryId).toEqual(queryId);
+        val refundInfo = refund!.loadInMsg<Excesses>().info;
+        if (refundInfo is TlbInternalMessage) {
+            expect(refundInfo.bounce).toEqual(false);
+            expect(refundInfo.value.grams).toBeGreater(value - RESOLVER_PIN_VALUE - grams("0.005"));
+            expect(refundInfo.value.grams < value - RESOLVER_PIN_VALUE).toEqual(true);
+        } else {
+            throw 0;
+        }
+        expect(testing.getAccountBalance(coll.address)).toEqual(before);
+        expect(coll.getWithdrawableRevenue()).toEqual(grams("5"));
+        expect(coll.getIsMintPending(labelIndex("bobby"))).toEqual(true);
+        expect(coll.getMintedCount()).toEqual(1);
+        i += 1;
+    }
 }
 
 // #5 admin guard: a masterchain new admin is rejected (would otherwise brick all admin ops).

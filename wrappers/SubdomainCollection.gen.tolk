@@ -92,19 +92,19 @@ fun SubdomainCollection.sendItemReady(
     return net.send(from, genericMsg);
 }
 
-fun SubdomainCollection.sendReportStaticData(
+fun SubdomainCollection.sendReportMintStatus(
     self,
     from: address,
     queryId: uint64,
     itemIndex: uint256,
-    collectionAddress: address,
+    responseDestination: address,
     config: SendParams = {},
 ): SendResultList {
     val genericMsg = createMessage({
         bounce: config.bounce,
         value: config.value,
         dest: self.address,
-        body: ReportStaticData { queryId, itemIndex, collectionAddress },
+        body: ReportMintStatus { queryId, itemIndex, responseDestination },
     });
     return net.send(from, genericMsg);
 }
@@ -315,6 +315,65 @@ fun SubdomainCollection.sendConfirmMint(
         value: config.value,
         dest: self.address,
         body: ConfirmMint { queryId, index },
+    });
+    return net.send(from, genericMsg);
+}
+
+fun SubdomainCollection.sendLockCollection(
+    self,
+    from: address,
+    deploymentId: uint64,
+    queryId: uint64,
+    parentDomain: address,
+    admin: address,
+    isLinked: bool,
+    meta: CollectionMeta,
+    config: SendParams = {},
+): SendResultList {
+    val genericMsg = createMessage({
+        bounce: config.bounce,
+        value: config.value,
+        dest: self.address,
+        body: LockCollection {
+            deploymentId,
+            queryId,
+            parentDomain,
+            admin,
+            isLinked,
+            meta: meta.toCell(),
+        },
+    });
+    return net.send(from, genericMsg);
+}
+
+fun SubdomainCollection.sendOwnershipAssigned(
+    self,
+    from: address,
+    queryId: uint64,
+    oldOwnerAddress: address?,
+    payload: TransferForwardPayload,
+    config: SendParams = {},
+): SendResultList {
+    val genericMsg = createMessage({
+        bounce: config.bounce,
+        value: config.value,
+        dest: self.address,
+        body: OwnershipAssigned { queryId, oldOwnerAddress, payload },
+    });
+    return net.send(from, genericMsg);
+}
+
+fun SubdomainCollection.sendExcesses(
+    self,
+    from: address,
+    queryId: uint64,
+    config: SendParams = {},
+): SendResultList {
+    val genericMsg = createMessage({
+        bounce: config.bounce,
+        value: config.value,
+        dest: self.address,
+        body: Excesses { queryId },
     });
     return net.send(from, genericMsg);
 }

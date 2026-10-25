@@ -10,6 +10,7 @@ import "@contracts/messages"
 import "@contracts/prices"
 import "@contracts/storage"
 import "@wrappers/SubdomainCollection.gen"
+import "@wrappers/SubdomainItem.gen"
 import "test-utils"
 
 fun zeroPriceConfig(): PriceConfig {
@@ -224,7 +225,7 @@ get fun `test v3: admin-only policy blocks users but not the admin`() {
     expect(adminMint).toHaveSuccessfulTx({ from: collection.address, deploy: true });
 }
 
-get fun `test v3: lost ItemReady is finalized through authenticated static data`() {
+get fun `test v3: lost ItemReady is finalized through authenticated mint status`() {
     val (collection, _parent, _owner, user) = deployLockedCollection();
     val index = labelIndex("alice");
     val request = createMessage({
@@ -530,58 +531,60 @@ get fun `test v3: pending label cannot be bypassed`() {
     expect(duplicate).toHaveFailedTx({ to: collection.address, exitCode: ERROR_LABEL_TAKEN });
 }
 
-get fun `test v3: static-data recovery authenticates sender and collection`() {
+get fun `test v3: mint recovery authenticates requester and NFT`() {
     val (collection, _parent, _owner, user) = deployLockedCollection();
-    val attacker = newActor("v3-static-attacker");
+    val attacker = newActor("v3-status-attacker");
     val index = labelIndex("alice");
-    val request = createMessage({
-        bounce: true,
-        dest: collection.address,
-        value: grams("6"),
-        body: RegisterSubdomain {
-            queryId: 10,
-            label: labelSlice("alice").toCell(),
-            setWalletToMinter: true,
-            content: testOnchainMetadata(),
-        },
-    });
-    testing.processSingleTraceStep(user.address, request);
-
-    val forgedSender = collection.sendReportStaticData(
+    val registered = testing.processSingleTraceStep(
+        user.address,
+        createMessage({
+            bounce: true,
+            dest: collection.address,
+            value: collection.getMintQuote(user.address, 5).requiredValue,
+            body: RegisterSubdomain {
+                queryId: 10,
+                label: labelSlice("alice").toCell(),
+                setWalletToMinter: true,
+                content: testOnchainMetadata(),
+            },
+        }),
+    );
+    testing.processSingleTraceStep(
+        collection.address,
+        OutMessage { messageCell: registered.outMessages.atCell(0) },
+    );
+    val forgedSender = collection.sendReportMintStatus(
         attacker.address,
         11,
         index,
-        collection.address,
+        attacker.address,
         { value: grams("0.01"), bounce: true },
     );
     expect(forgedSender).toHaveFailedTx({
         to: collection.address,
         exitCode: ERROR_NOT_FROM_COLLECTION,
     });
-
-    val itemAddress = collection.getNftAddressByIndex(index);
-    val wrongCollection = collection.sendReportStaticData(
-        itemAddress,
+    val item = SubdomainItem.fromAddress(collection.getNftAddressByIndex(index));
+    val forgedRequest = item.sendGetMintStatus(
+        attacker.address,
         12,
-        index,
         attacker.address,
         { value: grams("0.01"), bounce: true },
     );
-    expect(wrongCollection).toHaveFailedTx({
-        to: collection.address,
-        exitCode: ERROR_NOT_FROM_COLLECTION,
-    });
-    expect(collection.getIsMintPending(index)).toEqual(true);
-
-    val noPendingIndex = labelIndex("absent");
-    val noPending = collection.sendReportStaticData(
-        collection.getNftAddressByIndex(noPendingIndex),
+    expect(forgedRequest).toHaveFailedTx({ to: item.address, exitCode: ERROR_NOT_FROM_COLLECTION });
+    expect(forgedRequest.findTransaction<ReportMintStatus>({ from: item.address })).toEqual(null);
+    val wrongIndex = collection.sendReportMintStatus(
+        item.address,
         13,
-        noPendingIndex,
-        collection.address,
+        labelIndex("absent"),
+        attacker.address,
         { value: grams("0.01"), bounce: true },
     );
-    expect(noPending).toHaveSuccessfulTx({ to: collection.address });
+    expect(
+        wrongIndex,
+    ).toHaveFailedTx({ to: collection.address, exitCode: ERROR_NOT_FROM_COLLECTION });
+    expect(collection.getIsMintPending(index)).toEqual(true);
+    expect(collection.getMintedCount()).toEqual(0);
 }
 
 get fun `test v3: ConfirmMint requires pending state and caller funding`() {
@@ -690,9 +693,13 @@ get fun `test v3: withdrawal is capped by physical balance`() {
     expect(withdrawal).toHaveSuccessfulTx({ to: collection.address });
     val payout = withdrawal.findTransaction({ from: collection.address, to: owner.address })!;
     val paid = v3MessageValue(payout.loadInMsg<RemainingBitsAndRefs>().info);
-    expect(paid).toBeLessOrEqual(balanceBefore - COLLECTION_MIN_BALANCE - FWD_FEE_RESERVE);
-    expect(paid).toBeLess(accountedRevenue);
-    expect(collection.getWithdrawableRevenue()).toEqual(accountedRevenue - paid);
+    val withdrawnRevenue = accountedRevenue - collection.getWithdrawableRevenue();
+    expect(withdrawnRevenue).toEqual(balanceBefore - COLLECTION_MIN_BALANCE - FWD_FEE_RESERVE);
+    expect(paid > withdrawnRevenue).toEqual(true);
+    expect(paid).toBeLess(withdrawnRevenue + grams("0.05"));
+    expect(testing.getAccountBalance(collection.address)).toEqual(
+        COLLECTION_MIN_BALANCE + FWD_FEE_RESERVE,
+    );
 }
 
 get fun `test v3: item bounce keeps allowlist membership and clears pending mint`() {
@@ -771,4 +778,155 @@ get fun `test v3: new getters are total on skeleton and missing entries`() {
     expect(collection.getIsAllowlisted(user.address)).toEqual(false);
     expect(collection.getMintQuote(user.address, 1).allowed).toEqual(false);
     expect(collection.getMintQuote(user.address, MAX_DOMAIN_SIZE + 1).allowed).toEqual(false);
+}
+
+fun lateMintReceiptFixture(): (SubdomainCollection, Treasury, SendResult) {
+    testing.setNow(1700000000);
+    val (collection, _parent, _admin, minter) = deployLockedCollection();
+    val registered = testing.processSingleTraceStep(
+        minter.address,
+        createMessage({
+            bounce: true,
+            dest: collection.address,
+            value: collection.getMintQuote(minter.address, 5).requiredValue,
+            body: RegisterSubdomain {
+                queryId: 88,
+                label: labelSlice("alice").toCell(),
+                setWalletToMinter: true,
+                content: testOnchainMetadata(),
+            },
+        }),
+    );
+    val initialized = testing.processSingleTraceStep(
+        collection.address,
+        OutMessage { messageCell: registered.outMessages.atCell(0) },
+    );
+    return (collection, minter, initialized);
+}
+
+fun expectLateMintExcesses(
+    result: SendResult,
+    collection: SubdomainCollection,
+    recipient: address,
+    queryId: uint64,
+    incoming: coins,
+    balanceBefore: coins,
+) {
+    expect(result.outMessages.size()).toEqual(1);
+    val refund = result.outMessages.at<Excesses>(0);
+    expect(refund.info.dest).toEqual(recipient);
+    expect(refund.info.bounce).toEqual(false);
+    expect(refund.loadBody().queryId).toEqual(queryId);
+    expect(refund.info.value.grams).toBeGreater(0);
+    expect(refund.info.value.grams < incoming).toEqual(true);
+    expect(testing.getAccountBalance(collection.address)).toEqual(balanceBefore);
+    expect(collection.getWithdrawableRevenue()).toEqual(grams("5"));
+    expect(collection.getMintedCount()).toEqual(1);
+}
+
+get fun `test v3: late ItemReady refunds only its attached funds after recovery`() {
+    val (collection, minter, initialized) = lateMintReceiptFixture();
+    val payer = newActor("late-ready-probe-payer");
+    val index = labelIndex("alice");
+    val confirmed = collection.sendConfirmMint(
+        payer.address,
+        900,
+        index,
+        { value: MIN_CONFIRM_MINT_VALUE, bounce: true },
+    );
+    expect(confirmed).toHaveSuccessfulTx({ to: collection.address });
+    val probeRefund = confirmed.findTransaction<Excesses>({ from: collection.address, to: payer.address });
+    expect(probeRefund).toBeNotNull();
+    expect(probeRefund!.loadBody<Excesses>().queryId).toEqual(900);
+    expect(
+        confirmed.findTransaction<Excesses>({ from: collection.address, to: minter.address }),
+    ).toEqual(null);
+    val before = testing.getAccountBalance(collection.address);
+    repeat (2) {
+        val late = testing.processSingleTraceStep(
+            collection.getNftAddressByIndex(index),
+            OutMessage { messageCell: initialized.outMessages.atCell(0) },
+        );
+        expectLateMintExcesses(
+            late,
+            collection,
+            minter.address,
+            88,
+            ITEM_READY_VALUE,
+            before,
+        );
+    }
+}
+
+get fun `test v3: late recovery replies refund their own payers despite NFT transfer`() {
+    val (collection, minter, initialized) = lateMintReceiptFixture();
+    val payers: array<address> = [
+        newActor("late-probe-a").address,
+        newActor("late-probe-b").address,
+    ];
+    var replies: array<cell> = [];
+    val index = labelIndex("alice");
+    val item = SubdomainItem.fromAddress(collection.getNftAddressByIndex(index));
+    var i = 0;
+    repeat (2) {
+        val probe = testing.processSingleTraceStep(
+            payers.get(i),
+            createMessage({
+                bounce: true,
+                dest: collection.address,
+                value: MIN_CONFIRM_MINT_VALUE,
+                body: ConfirmMint {
+                    queryId: 901 + i,
+                    index,
+                },
+            }),
+        );
+        val reply = testing.processSingleTraceStep(
+            collection.address,
+            OutMessage { messageCell: probe.outMessages.atCell(0) },
+        );
+        expect(reply.outMessages.at<ReportMintStatus>(0).loadBody().responseDestination).toEqual(
+            payers.get(i),
+        );
+        replies.push(reply.outMessages.atCell(0));
+        i += 1;
+    }
+    val newOwner = newActor("late-probe-new-nft-owner");
+    item.sendTransferOwnership(
+        minter.address,
+        903,
+        makeTransferData(newOwner.address, minter.address, 0),
+        { value: grams("0.1"), bounce: true },
+    );
+    expect(item.getNftData().ownerAddress).toEqual(newOwner.address);
+    net.send(item.address, OutMessage { messageCell: initialized.outMessages.atCell(0) });
+    val before = testing.getAccountBalance(collection.address);
+    i = 1;
+    repeat (2) {
+        val late = testing.processSingleTraceStep(
+            item.address,
+            OutMessage { messageCell: replies.get(i) },
+        );
+        expectLateMintExcesses(
+            late,
+            collection,
+            payers.get(i),
+            901 + i,
+            MIN_CONFIRM_MINT_VALUE,
+            before,
+        );
+        i -= 1;
+    }
+    val replay = testing.processSingleTraceStep(
+        item.address,
+        OutMessage { messageCell: replies.get(0) },
+    );
+    expectLateMintExcesses(
+        replay,
+        collection,
+        payers.get(0),
+        901,
+        MIN_CONFIRM_MINT_VALUE,
+        before,
+    );
 }

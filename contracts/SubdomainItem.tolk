@@ -8,7 +8,7 @@ contract SubdomainItem {
     author: "tolk-subdomains"
     version: "5.0.0"
     description: "Subdomain NFT item (TEP-62) holding its own DNS records."
-    incomingMessages: AllowedItemMessage
+    incomingMessages: AllowedItemMessage | Excesses
     storage: ItemStorageInitialized
     storageAtDeployment: ItemStorageNotInitialized
 }
@@ -18,6 +18,7 @@ type AllowedItemMessage =
     | EditContent
     | ChangeDnsRecord
     | GetStaticData
+    | GetMintStatus
 
 fun ItemStorageInitialized.save(self) {
     contract.setData(self.toCell());
@@ -188,6 +189,21 @@ fun onInternalMessage(in: InMessage) {
             storage.records = dnsRecords.toCell();
             storage.lastTouch = blockchain.now();
             storage.save();
+        }
+
+        GetMintStatus => {
+            assert (in.senderAddress == storage.collectionAddress) throw ERROR_NOT_FROM_COLLECTION;
+            val response = createMessage({
+                bounce: BounceMode.NoBounce,
+                dest: storage.collectionAddress,
+                value: 0,
+                body: ReportMintStatus {
+                    queryId: msg.queryId,
+                    itemIndex: storage.index,
+                    responseDestination: msg.responseDestination,
+                },
+            });
+            response.send(SEND_MODE_CARRY_ALL_REMAINING_MESSAGE_VALUE);
         }
 
         GetStaticData => {

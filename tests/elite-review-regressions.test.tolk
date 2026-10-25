@@ -222,6 +222,7 @@ get fun `test elite review: failed item deploy rolls the label back and refunds`
         value: grams("0.065"),
         body: richBounceBody(originalInit.toCell(), ITEM_DEPLOY_COST),
     }).bounced();
+    val balanceBeforeBounce = testing.getAccountBalance(coll.address);
     val rollback = testing.processSingleTraceStep(itemAddress, bounced);
 
     expect(coll.getMintedCount()).toEqual(0);
@@ -229,7 +230,9 @@ get fun `test elite review: failed item deploy rolls the label back and refunds`
     expect(rollback.outMessages.size()).toEqual(1);
     val refund = rollback.outMessages.at<Excesses>(0);
     expect(refund.loadBody().queryId).toEqual(71);
-    expect(refund.info.value.grams).toEqual(grams("5.065"));
+    expect(refund.info.value.grams).toBeGreater(grams("5.06"));
+    expect(refund.info.value.grams < grams("5.065")).toEqual(true);
+    expect(testing.getAccountBalance(coll.address)).toEqual(balanceBeforeBounce - grams("5"));
 
     // The rollback really frees the hash slot; a normal retry deploys the item.
     val (retried, _retryRes) = mintSubdomain(coll, user, "alice");

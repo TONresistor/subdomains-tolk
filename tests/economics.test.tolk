@@ -104,13 +104,12 @@ get fun `test economics: overpayment is refunded to the buyer (only the price is
     expect(refundReceived < grams("14.95")).toEqual(true);
 }
 
-get fun `test economics: exact funding mints with no refund`() {
+get fun `test economics: exact funding refunds unused execution budget`() {
     val (coll, _parent, _owner, user) = deployLockedCollection();
 
-    // Send exactly price + deploy + buffer; refund is 0 so no buyer-bound message.
     val (item, res) = mintSubdomain(coll, user, "alice", REQUIRED);
     expect(testing.isDeployed(item.address)).toEqual(true);
-    expect(res.findTransaction({ from: coll.address, to: user.address })).toEqual(null);
+    expect(mintExcesses(res, coll.address, user.address, 7)).toBeGreater(grams("0.02"));
 }
 
 get fun `test economics: under the price+deploy+buffer floor is rejected`() {
@@ -171,7 +170,7 @@ get fun `test v4 fees: free mint accepts the exact base quote and rejects one na
     );
     expect(exactMint).toHaveSuccessfulTx({ to: coll.address });
     expect(exactMint.findTransaction({ from: coll.address, deploy: true })).toBeNotNull();
-    expect(exactMint.findTransaction({ from: coll.address, to: user.address })).toEqual(null);
+    expect(mintExcesses(exactMint, coll.address, user.address, 11)).toBeGreater(grams("0.02"));
     expect(testing.getAccountBalance(coll.address)).toBeGreaterOrEqual(balanceBefore);
 
     val item = SubdomainItem.fromAddress(coll.getNftAddressByIndex(labelIndex("alice")));
@@ -274,7 +273,7 @@ get fun `test v5 fees: Locked no-renew parent never charges or sends a heartbeat
     expect(coll.getLastParentFillUp()).toEqual(lastFill);
 }
 
-get fun `test v4 fees: maximum label mints at the same exact base funding`() {
+get fun `test v4 fees: maximum label mints at its exact uniform quote`() {
     val (coll, _parent, _owner, user) = deployFreeCollection(false);
     var labelBuilder = beginCell();
     repeat (MAX_DOMAIN_SIZE) {

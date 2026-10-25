@@ -139,10 +139,11 @@ get fun `test v3 parent safety: Linked retry is blocked while return is in fligh
 }
 
 get fun `test v3 parent safety: Factory retry probes but never duplicates an in-flight handoff`() {
+    testing.setNow(1700000000);
     val owner = newActor("v3-factory-inflight-owner");
     val parent = newActor("v3-factory-inflight-parent");
     val factory = SubdomainFactory.fromStorage({ pending: [] });
-    factory.deploy(owner.address, { value: grams("1"), bounce: false });
+    factory.deploy(owner.address, { value: grams("0.001"), bounce: false });
 
     val create = testing.processSingleTraceStep(
         parent.address,
@@ -170,25 +171,45 @@ get fun `test v3 parent safety: Factory retry probes but never duplicates an in-
     val handoffMessage = handoff.outMessages.at<TransferOwnership>(0);
     expect(handoffMessage.info.dest).toEqual(parent.address);
 
-    val retry = testing.processSingleTraceStep(
-        owner.address,
-        createMessage({
-            bounce: true,
-            dest: factory.address,
-            value: HANDOFF_RETRY_VALUE,
-            body: RetryCollectionDeployment {
-                queryId: 1006,
-                collectionAddress,
-            },
-        }),
-    );
+    val balanceBefore = testing.getAccountBalance(factory.address);
+    expect(balanceBefore < HANDOFF_CONFIRM_VALUE).toEqual(true);
+    var attempt = 0;
+    repeat (3) {
+        val value = attempt == 1 ? grams("0.5") : HANDOFF_RETRY_VALUE;
+        val queryId = 1100 + attempt;
+        val retry = testing.processSingleTraceStep(
+            owner.address,
+            createMessage({
+                bounce: true,
+                dest: factory.address,
+                value,
+                body: RetryCollectionDeployment { queryId, collectionAddress },
+            }),
+        );
 
-    expect(retry.outMessages.size()).toEqual(2);
-    expect(retry.outMessages.at<ConfirmParentHandoff>(0).info.dest).toEqual(collectionAddress);
-    expect(retry.outMessages.at<ConfirmParentHandoff>(0).info.value.grams).toEqual(
-        HANDOFF_CONFIRM_VALUE,
+        expect(retry.outMessages.size()).toEqual(2);
+        val confirmation = retry.outMessages.at<ConfirmParentHandoff>(0);
+        expect(confirmation.info.dest).toEqual(collectionAddress);
+        expect(confirmation.info.value.grams).toEqual(HANDOFF_CONFIRM_VALUE);
+        val refund = retry.outMessages.at<Excesses>(1);
+        expect(refund.info.dest).toEqual(owner.address);
+        expect(refund.info.bounce).toEqual(false);
+        expect(refund.loadBody().queryId).toEqual(queryId);
+        expect(refund.info.value.grams).toBeGreater(value - HANDOFF_CONFIRM_VALUE - grams("0.005"));
+        expect(refund.info.value.grams < value - HANDOFF_CONFIRM_VALUE).toEqual(true);
+        expect(testing.getAccountBalance(factory.address)).toEqual(balanceBefore);
+        attempt += 1;
+    }
+
+    val low = factory.sendRetryCollectionDeployment(
+        owner.address,
+        1103,
+        collectionAddress,
+        { value: HANDOFF_RETRY_VALUE - 1, bounce: true },
     );
-    expect(retry.outMessages.at<Excesses>(1).info.dest).toEqual(owner.address);
+    expect(low).toHaveFailedTx({ to: factory.address, exitCode: ERROR_INSUFFICIENT_BALANCE });
+    expect(low.findTransaction<ConfirmParentHandoff>({ from: factory.address })).toEqual(null);
+    expect(testing.getAccountBalance(factory.address)).toEqual(balanceBefore);
 
     val bounced = createMessage({
         bounce: false,
@@ -226,6 +247,97 @@ get fun `test v3 parent safety: Factory retry probes but never duplicates an in-
     expect(
         duplicate.findTransaction<TransferOwnership>({ from: factory.address, to: parent.address }),
     ).toEqual(null);
+}
+
+get fun `test v3 parent safety: duplicate locks preserve reserves and mint funds`() {
+    testing.setNow(1700000000);
+    var linked = false;
+    repeat (2) {
+        val (collection, parent, admin, user) = linked
+            ? deployLinkedCollection()
+            : deployLockedCollection();
+        mintSubdomain(collection, user, "alice", grams("5.1"));
+        val pendingIndex = labelIndex("pending");
+        testing.processSingleTraceStep(
+            user.address,
+            createMessage({
+                bounce: true,
+                dest: collection.address,
+                value: grams("3.1"),
+                body: RegisterSubdomain {
+                    queryId: 1200,
+                    label: labelSlice("pending").toCell(),
+                    setWalletToMinter: false,
+                    content: testOnchainMetadata(),
+                },
+            }),
+        );
+        expect(collection.getIsMintPending(pendingIndex)).toEqual(true);
+        val balanceBefore = testing.getAccountBalance(collection.address);
+        val master = newActor("master", 0).address;
+        var attempt = 0;
+        repeat (3) {
+            val value = attempt == 1 ? grams("0.5") : COLLECTION_DEPLOY_VALUE;
+            val queryId = 1201 + attempt;
+            val retry = testing.processSingleTraceStep(
+                master,
+                createMessage({
+                    bounce: true,
+                    dest: collection.address,
+                    value,
+                    body: LockCollection {
+                        queryId,
+                        parentDomain: parent.address,
+                        admin: admin.address,
+                        isLinked: linked,
+                        meta: makeMeta().toCell(),
+                    },
+                }),
+            );
+            expect(retry.outMessages.size()).toEqual(2);
+            val ready = retry.outMessages.at<CollectionReady>(0);
+            expect(ready.info.dest).toEqual(master);
+            expect(ready.info.value.grams).toEqual(FACTORY_READY_VALUE);
+            expect(ready.loadBody().queryId).toEqual(queryId);
+            expect(ready.loadBody().isNew).toEqual(false);
+            val refund = retry.outMessages.at<Excesses>(1);
+            expect(refund.info.dest).toEqual(admin.address);
+            expect(refund.info.bounce).toEqual(false);
+            expect(refund.loadBody().queryId).toEqual(queryId);
+            expect(refund.info.value.grams).toBeGreater(
+                value - FACTORY_READY_VALUE - grams("0.005"),
+            );
+            expect(refund.info.value.grams < value - FACTORY_READY_VALUE).toEqual(true);
+            expect(testing.getAccountBalance(collection.address)).toEqual(balanceBefore);
+            expect(collection.getWithdrawableRevenue()).toEqual(grams("5"));
+            expect(collection.getIsMintPending(pendingIndex)).toEqual(true);
+            expect(collection.getMintedCount()).toEqual(1);
+            attempt += 1;
+        }
+        val low = collection.sendAny(
+            master,
+            LockCollection {
+                queryId: 1204,
+                parentDomain: parent.address,
+                admin: admin.address,
+                isLinked: linked,
+                meta: makeMeta().toCell(),
+            }.toCell(),
+            { value: FACTORY_READY_VALUE, bounce: true },
+        );
+        expect(low).toHaveTx({
+            to: collection.address,
+            exitCode: 0,
+            actionExitCode: 37,
+            success: false,
+        });
+        expect(low.findTransaction<CollectionReady>({ from: collection.address })).toEqual(null);
+        expect(low.findTransaction<Excesses>({ from: collection.address })).toEqual(null);
+        expect(testing.getAccountBalance(collection.address)).toBeGreaterOrEqual(balanceBefore);
+        expect(collection.getWithdrawableRevenue()).toEqual(grams("5"));
+        expect(collection.getIsMintPending(pendingIndex)).toEqual(true);
+        linked = true;
+    }
 }
 
 get fun `test v3 parent safety: Factory return retry requires bounce and persists its lock`() {
