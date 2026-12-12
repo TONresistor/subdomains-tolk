@@ -4,6 +4,8 @@ Permissionless subdomain registries for TON, written in Tolk with [Acton](https:
 Project clients support `.ton` domains and collectibles `.t.me` Telegram Username NFTs outside active auctions.
 Each subdomain is a transferable TEP-62 NFT with owner-managed TEP-81 DNS records.
 
+You can create subdomains at [app.resistance.dog](https://app.resistance.dog) or in the [Resistance Tools Telegram Mini App](https://t.me/ResistanceToolsBot).
+
 ## Contracts
 
 | Contract | Role |
